@@ -449,8 +449,29 @@ func (c *Conn) canAuth() bool {
 	if c.state != imap.ConnStateNotAuthenticated {
 		return false
 	}
-	_, isTLS := c.conn.(*tls.Conn)
-	return isTLS || c.server.options.InsecureAuth
+	return connIsTLS(c.conn) || c.server.options.InsecureAuth
+}
+
+// connIsTLS reports whether conn is (or wraps) a TLS connection. It unwraps any
+// middleware that exposes the underlying connection via a NetConn() method, so
+// that implicit-TLS (IMAPS) connections are recognized even when the
+// application wraps accepted connections (e.g. for connection management).
+func connIsTLS(conn net.Conn) bool {
+	for conn != nil {
+		if _, ok := conn.(*tls.Conn); ok {
+			return true
+		}
+		u, ok := conn.(interface{ NetConn() net.Conn })
+		if !ok {
+			return false
+		}
+		next := u.NetConn()
+		if next == conn {
+			return false
+		}
+		conn = next
+	}
+	return false
 }
 
 func (c *Conn) writeStatusResp(tag string, statusResp *imap.StatusResponse) error {

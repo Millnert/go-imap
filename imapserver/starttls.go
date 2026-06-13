@@ -11,7 +11,7 @@ import (
 )
 
 func (c *Conn) canStartTLS() bool {
-	_, isTLS := c.conn.(*tls.Conn)
+	isTLS := connIsTLS(c.conn)
 	return c.server.options.TLSConfig != nil && c.state == imap.ConnStateNotAuthenticated && !isTLS
 }
 
