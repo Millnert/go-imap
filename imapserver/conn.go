@@ -203,15 +203,8 @@ func (c *Conn) serve() {
 }
 
 func (c *Conn) readCommand(dec *imapwire.Decoder) error {
-	for {
-		if dec.EOF() {
-			return nil
-		}
-
-		if dec.ExpectCRLF() {
-			continue
-		}
-		break
+	if dec.CRLF() {
+		return nil // allow empty newlines
 	}
 
 	var tag, name string
