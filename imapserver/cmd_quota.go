@@ -1,6 +1,8 @@
 package imapserver
 
 import (
+	"strings"
+
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/internal/imapwire"
 )
@@ -72,7 +74,9 @@ func (c *Conn) handleSetQuota(dec *imapwire.Decoder) error {
 		if !dec.ExpectAtom(&name) || !dec.ExpectSP() || !dec.ExpectNumber64(&limit) {
 			return dec.Err()
 		}
-		limits[imap.QuotaResourceType(name)] = limit
+		// RFC 9208 §7: resource names are case-insensitive; normalize to the
+		// canonical upper-case form so e.g. "storage" maps to STORAGE.
+		limits[imap.QuotaResourceType(strings.ToUpper(name))] = limit
 		return nil
 	})
 	if err != nil {
