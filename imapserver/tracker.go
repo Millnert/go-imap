@@ -39,6 +39,16 @@ func (t *MailboxTracker) NewSession() *SessionTracker {
 }
 
 func (t *MailboxTracker) queueUpdate(update *trackerUpdate, source *SessionTracker) {
+	t.queueUpdateOpts(update, source, false)
+}
+
+// queueUpdateOpts is the shared implementation for the Queue* methods. When
+// monotonic is true and the update is a numMessages (EXISTS) update, a value
+// that is not strictly greater than the current count is ignored (no panic, no
+// dispatch) instead of panicking — see QueueNumMessagesMonotonic. The check and
+// the dispatch happen atomically under t.mutex so concurrent out-of-order
+// callers cannot race.
+func (t *MailboxTracker) queueUpdateOpts(update *trackerUpdate, source *SessionTracker, monotonic bool) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 
@@ -46,7 +56,18 @@ func (t *MailboxTracker) queueUpdate(update *trackerUpdate, source *SessionTrack
 		panic(fmt.Errorf("imapserver: expunge sequence number (%v) out of range (%v messages in mailbox)", update.expunge, t.numMessages))
 	}
 	if update.numMessages != 0 && update.numMessages < t.numMessages {
+		if monotonic {
+			// Stale/out-of-order EXISTS: a higher count was already applied (e.g. a
+			// concurrent insert's notify landed first). Ignoring it is correct —
+			// the count is already at least this high and the EXISTS for the higher
+			// count was/will be dispatched. Do NOT lower the count or dispatch.
+			return
+		}
 		panic(fmt.Errorf("imapserver: cannot decrease mailbox number of messages from %v to %v", t.numMessages, update.numMessages))
+	}
+	if monotonic && update.numMessages != 0 && update.numMessages == t.numMessages {
+		// No change: equal count carries no new EXISTS information.
+		return
 	}
 
 	for st := range t.sessions {
@@ -99,6 +120,23 @@ func (t *MailboxTracker) QueueNumMessages(n uint32) {
 func (t *MailboxTracker) QueueNumMessagesExcept(n uint32, source *SessionTracker) {
 	// TODO: merge consecutive NumMessages updates
 	t.queueUpdate(&trackerUpdate{numMessages: n}, source)
+}
+
+// QueueNumMessagesMonotonic queues a new EXISTS update only if n is strictly
+// greater than the current message count, otherwise it is a no-op. Unlike
+// QueueNumMessages it never panics on a stale/lower n.
+//
+// This is the safe entry point for callers that compute an ABSOLUTE post-insert
+// count outside any lock and may invoke it out of order with respect to other
+// concurrent inserts (e.g. two concurrent APPEND/LMTP deliveries to the same
+// mailbox that commit in count order N then N+1 but race their post-commit
+// notify in reverse). The check-and-apply is atomic under the tracker mutex, so
+// concurrent callers cannot race the count down. Ignoring a non-increasing n is
+// correct: the count only decreases via QueueExpunge, and every insert's
+// absolute count is >= the tracker's current (post-expunge) count, so a value
+// <= current carries no EXISTS that a higher value did not already carry.
+func (t *MailboxTracker) QueueNumMessagesMonotonic(n uint32) {
+	t.queueUpdateOpts(&trackerUpdate{numMessages: n}, nil, true)
 }
 
 // QueueMailboxFlags queues a new FLAGS update.
