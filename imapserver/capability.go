@@ -105,6 +105,11 @@ func (c *Conn) availableCaps() []imap.Cap {
 			caps = append(caps, imap.Cap("ACL"))
 		}
 
+		// Add METADATA capabilities if the session supports it (RFC 5464)
+		if _, ok := c.session.(SessionMetadata); ok {
+			caps = append(caps, imap.CapMetadata, imap.CapMetadataServer)
+		}
+
 		// Add QUOTA capabilities if the session supports it (RFC 9208)
 		if _, ok := c.session.(SessionQuota); ok {
 			caps = append(caps, imap.CapQuota)

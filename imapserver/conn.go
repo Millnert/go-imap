@@ -277,6 +277,10 @@ func (c *Conn) readCommand(dec *imapwire.Decoder) error {
 		err = c.handleListRights(dec)
 	case "MYRIGHTS":
 		err = c.handleMyRights(dec)
+	case "GETMETADATA":
+		err = c.handleGetMetadata(dec)
+	case "SETMETADATA":
+		err = c.handleSetMetadata(dec)
 	case "GETQUOTA":
 		err = c.handleGetQuota(dec)
 	case "GETQUOTAROOT":
