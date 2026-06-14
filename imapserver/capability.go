@@ -110,11 +110,13 @@ func (c *Conn) availableCaps() []imap.Cap {
 			caps = append(caps, imap.CapMetadata, imap.CapMetadataServer)
 		}
 
-		// Add QUOTA capabilities if the session supports it (RFC 9208)
+		// Add QUOTA capabilities if the session supports it (RFC 9208). Advertise
+		// only the resource types we actually report — currently STORAGE. We do not
+		// advertise QUOTA=RES-MESSAGE because no per-user message limit is reported;
+		// advertising a resource we never return would mislead clients.
 		if _, ok := c.session.(SessionQuota); ok {
 			caps = append(caps, imap.CapQuota)
 			caps = append(caps, imap.Cap("QUOTA=RES-STORAGE"))
-			caps = append(caps, imap.Cap("QUOTA=RES-MESSAGE"))
 		}
 		// Advertise QUOTASET when the session also supports SETQUOTA
 		if _, ok := c.session.(SessionSetQuota); ok {

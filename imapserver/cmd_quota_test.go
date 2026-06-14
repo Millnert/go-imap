@@ -173,8 +173,10 @@ func TestQuota_Capability(t *testing.T) {
 	if !hasStorage {
 		t.Error("CAPABILITY: missing QUOTA=RES-STORAGE")
 	}
-	if !hasMessage {
-		t.Error("CAPABILITY: missing QUOTA=RES-MESSAGE")
+	// The server advertises only the resource types it actually reports. STORAGE
+	// is reported; MESSAGE is NOT, so QUOTA=RES-MESSAGE must NOT be advertised.
+	if hasMessage {
+		t.Error("CAPABILITY: unexpected QUOTA=RES-MESSAGE (server reports only STORAGE)")
 	}
 }
 
