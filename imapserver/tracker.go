@@ -66,16 +66,39 @@ func (t *MailboxTracker) queueUpdate(update *trackerUpdate, source *SessionTrack
 
 // QueueExpunge queues a new EXPUNGE update.
 func (t *MailboxTracker) QueueExpunge(seqNum uint32) {
+	t.QueueExpungeExcept(seqNum, nil)
+}
+
+// QueueExpungeExcept queues a new EXPUNGE update, skipping the source session.
+//
+// If source is not nil, the update won't be dispatched to it. This lets a
+// mutating session that has already written its own EXPUNGE response (via the
+// command's writer) avoid receiving a duplicate of the same EXPUNGE on its next
+// Poll, while peer sessions still get the unsolicited update.
+//
+// The tracker's numMessages count is still decremented regardless of source, so
+// the shared count stays consistent for all sessions.
+func (t *MailboxTracker) QueueExpungeExcept(seqNum uint32, source *SessionTracker) {
 	if seqNum == 0 {
 		panic("imapserver: invalid expunge message sequence number")
 	}
-	t.queueUpdate(&trackerUpdate{expunge: seqNum}, nil)
+	t.queueUpdate(&trackerUpdate{expunge: seqNum}, source)
 }
 
 // QueueNumMessages queues a new EXISTS update.
 func (t *MailboxTracker) QueueNumMessages(n uint32) {
+	t.QueueNumMessagesExcept(n, nil)
+}
+
+// QueueNumMessagesExcept queues a new EXISTS update, skipping the source session.
+//
+// If source is not nil, the update won't be dispatched to it. This lets a
+// mutating session that has already accounted for the new message count avoid a
+// duplicate EXISTS on its next Poll, while peers still get the unsolicited
+// update. The tracker's numMessages count is advanced regardless of source.
+func (t *MailboxTracker) QueueNumMessagesExcept(n uint32, source *SessionTracker) {
 	// TODO: merge consecutive NumMessages updates
-	t.queueUpdate(&trackerUpdate{numMessages: n}, nil)
+	t.queueUpdate(&trackerUpdate{numMessages: n}, source)
 }
 
 // QueueMailboxFlags queues a new FLAGS update.
