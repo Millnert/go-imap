@@ -105,6 +105,17 @@ func (c *Conn) availableCaps() []imap.Cap {
 			caps = append(caps, imap.Cap("ACL"))
 		}
 
+		// Add QUOTA capabilities if the session supports it (RFC 9208)
+		if _, ok := c.session.(SessionQuota); ok {
+			caps = append(caps, imap.CapQuota)
+			caps = append(caps, imap.Cap("QUOTA=RES-STORAGE"))
+			caps = append(caps, imap.Cap("QUOTA=RES-MESSAGE"))
+		}
+		// Advertise QUOTASET when the session also supports SETQUOTA
+		if _, ok := c.session.(SessionSetQuota); ok {
+			caps = append(caps, imap.CapQuotaSet)
+		}
+
 		// Add THREAD capabilities if the session supports it
 		if _, ok := c.session.(SessionThread); ok {
 			caps = append(caps, imap.Cap("THREAD=ORDEREDSUBJECT"))
