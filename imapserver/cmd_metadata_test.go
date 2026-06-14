@@ -1,9 +1,12 @@
 package imapserver_test
 
 import (
+	"bufio"
 	"net"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -279,5 +282,214 @@ func TestMetadata_DepthOption(t *testing.T) {
 	_, err := c.GetMetadata("INBOX", []string{"/private/y"}, opts).Wait()
 	if err != nil {
 		t.Fatalf("GetMetadata with DEPTH infinity = %v", err)
+	}
+}
+
+// TestMetadata_BinaryValueRoundTrip checks that a value containing NUL and other
+// non-printable bytes (which forces literal encoding on the wire) round-trips
+// byte-for-byte through SETMETADATA/GETMETADATA.
+func TestMetadata_BinaryValueRoundTrip(t *testing.T) {
+	c, cleanup := newMetadataClientServerPair(t)
+	defer cleanup()
+
+	binary := []byte{0x00, 0x01, 0x02, 'a', 0x00, 0xff, '\r', '\n', 0x7f, 'z'}
+	if err := c.SetMetadata("INBOX", map[string]*[]byte{"/private/blob": &binary}).Wait(); err != nil {
+		t.Fatalf("SetMetadata (binary) = %v", err)
+	}
+
+	data, err := c.GetMetadata("INBOX", []string{"/private/blob"}, nil).Wait()
+	if err != nil {
+		t.Fatalf("GetMetadata (binary) = %v", err)
+	}
+	got, ok := data.Entries["/private/blob"]
+	if !ok || got == nil {
+		t.Fatalf("GetMetadata (binary): /private/blob missing or nil; entries = %v", data.Entries)
+	}
+	if string(*got) != string(binary) {
+		t.Errorf("binary value round-trip mismatch:\n got %v\nwant %v", *got, binary)
+	}
+}
+
+// newRawMetadataServer starts a METADATA-capable server and returns a raw TCP
+// connection to it (NOT wrapped by the go-imap client), reading past the
+// untagged greeting, so the caller can drive the protocol byte-for-byte.
+func newRawMetadataServer(t *testing.T) (net.Conn, *bufio.Reader, func()) {
+	t.Helper()
+
+	u := imapmemserver.NewUser(metadataTestUsername, metadataTestPassword)
+	u.Create("INBOX", nil)
+
+	srv := imapserver.New(&imapserver.Options{
+		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			return newMetadataSession(u), nil, nil
+		},
+		InsecureAuth: true,
+		Caps: imap.CapSet{
+			imap.CapIMAP4rev1: {},
+		},
+	})
+
+	ln, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("net.Listen() = %v", err)
+	}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial() = %v", err)
+	}
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	br := bufio.NewReader(conn)
+	// Read the untagged "* OK ..." greeting.
+	if _, err := br.ReadString('\n'); err != nil {
+		t.Fatalf("reading greeting: %v", err)
+	}
+
+	cleanup := func() {
+		conn.Close()
+		srv.Close()
+	}
+	return conn, br, cleanup
+}
+
+// rawSendCommand writes a raw command line and reads response lines until the
+// tagged response for tag is seen, returning all collected lines joined by "\n".
+func rawSendCommand(t *testing.T, conn net.Conn, br *bufio.Reader, tag, line string) string {
+	t.Helper()
+	if _, err := conn.Write([]byte(line)); err != nil {
+		t.Fatalf("writing %q: %v", line, err)
+	}
+	var sb strings.Builder
+	for {
+		resp, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading response after %q: %v (got so far: %q)", line, err, sb.String())
+		}
+		sb.WriteString(resp)
+		if strings.HasPrefix(resp, tag+" ") {
+			break
+		}
+	}
+	return sb.String()
+}
+
+// TestMetadata_RawWireRFCOrder is a raw-wire regression test (bypassing the
+// go-imap client) that verifies the server accepts the RFC 5464 §5
+// options-FIRST order that real clients (Thunderbird/Dovecot/mutt) send.
+func TestMetadata_RawWireRFCOrder(t *testing.T) {
+	conn, br, cleanup := newRawMetadataServer(t)
+	defer cleanup()
+
+	// Authenticate.
+	if resp := rawSendCommand(t, conn, br, "a1",
+		"a1 LOGIN "+metadataTestUsername+" "+metadataTestPassword+"\r\n"); !strings.Contains(resp, "a1 OK") {
+		t.Fatalf("LOGIN failed: %q", resp)
+	}
+
+	// Seed a value.
+	if resp := rawSendCommand(t, conn, br, "a2",
+		"a2 SETMETADATA INBOX (/private/comment \"hello\")\r\n"); !strings.Contains(resp, "a2 OK") {
+		t.Fatalf("SETMETADATA failed: %q", resp)
+	}
+
+	// RFC options-first order: GETMETADATA (DEPTH 1) INBOX (/private/comment)
+	resp := rawSendCommand(t, conn, br, "a3",
+		"a3 GETMETADATA (DEPTH 1) INBOX (/private/comment)\r\n")
+	if !strings.Contains(resp, "* METADATA INBOX (\"/private/comment\" \"hello\")") {
+		t.Errorf("GETMETADATA (DEPTH 1) response missing expected METADATA line:\n%s", resp)
+	}
+	if !strings.Contains(resp, "a3 OK") {
+		t.Errorf("GETMETADATA (DEPTH 1) not tagged OK:\n%s", resp)
+	}
+
+	// RFC options-first order with MAXSIZE: GETMETADATA (MAXSIZE 1024) INBOX (/private/comment)
+	resp = rawSendCommand(t, conn, br, "a4",
+		"a4 GETMETADATA (MAXSIZE 1024) INBOX (/private/comment)\r\n")
+	if !strings.Contains(resp, "* METADATA INBOX (\"/private/comment\" \"hello\")") {
+		t.Errorf("GETMETADATA (MAXSIZE 1024) response missing expected METADATA line:\n%s", resp)
+	}
+	if !strings.Contains(resp, "a4 OK") {
+		t.Errorf("GETMETADATA (MAXSIZE 1024) not tagged OK:\n%s", resp)
+	}
+
+	// RFC options-first with a single bare (non-parenthesized) entry.
+	resp = rawSendCommand(t, conn, br, "a5",
+		"a5 GETMETADATA (DEPTH infinity) INBOX /private/comment\r\n")
+	if !strings.Contains(resp, "* METADATA INBOX (\"/private/comment\" \"hello\")") {
+		t.Errorf("GETMETADATA bare-entry response missing expected METADATA line:\n%s", resp)
+	}
+	if !strings.Contains(resp, "a5 OK") {
+		t.Errorf("GETMETADATA bare-entry not tagged OK:\n%s", resp)
+	}
+}
+
+// TestMetadata_RawWireLegacyOrder verifies the server still accepts the legacy
+// mailbox-FIRST order (the order older go-imap clients emitted), so we remain
+// backwards-compatible while also supporting the RFC order.
+func TestMetadata_RawWireLegacyOrder(t *testing.T) {
+	conn, br, cleanup := newRawMetadataServer(t)
+	defer cleanup()
+
+	if resp := rawSendCommand(t, conn, br, "b1",
+		"b1 LOGIN "+metadataTestUsername+" "+metadataTestPassword+"\r\n"); !strings.Contains(resp, "b1 OK") {
+		t.Fatalf("LOGIN failed: %q", resp)
+	}
+	if resp := rawSendCommand(t, conn, br, "b2",
+		"b2 SETMETADATA INBOX (/private/comment \"hi\")\r\n"); !strings.Contains(resp, "b2 OK") {
+		t.Fatalf("SETMETADATA failed: %q", resp)
+	}
+
+	// Legacy mailbox-first with options after the mailbox.
+	resp := rawSendCommand(t, conn, br, "b3",
+		"b3 GETMETADATA INBOX (DEPTH 1) (/private/comment)\r\n")
+	if !strings.Contains(resp, "* METADATA INBOX (\"/private/comment\" \"hi\")") {
+		t.Errorf("legacy-order response missing expected METADATA line:\n%s", resp)
+	}
+	if !strings.Contains(resp, "b3 OK") {
+		t.Errorf("legacy-order not tagged OK:\n%s", resp)
+	}
+
+	// Legacy mailbox-first without options (plain entries list).
+	resp = rawSendCommand(t, conn, br, "b4",
+		"b4 GETMETADATA INBOX (/private/comment)\r\n")
+	if !strings.Contains(resp, "* METADATA INBOX (\"/private/comment\" \"hi\")") {
+		t.Errorf("legacy no-options response missing expected METADATA line:\n%s", resp)
+	}
+	if !strings.Contains(resp, "b4 OK") {
+		t.Errorf("legacy no-options not tagged OK:\n%s", resp)
+	}
+}
+
+// TestMetadata_RawWireNilRemoves verifies via raw wire that SETMETADATA with a
+// NIL value removes the entry (subsequent GETMETADATA returns NIL).
+func TestMetadata_RawWireNilRemoves(t *testing.T) {
+	conn, br, cleanup := newRawMetadataServer(t)
+	defer cleanup()
+
+	if resp := rawSendCommand(t, conn, br, "c1",
+		"c1 LOGIN "+metadataTestUsername+" "+metadataTestPassword+"\r\n"); !strings.Contains(resp, "c1 OK") {
+		t.Fatalf("LOGIN failed: %q", resp)
+	}
+	if resp := rawSendCommand(t, conn, br, "c2",
+		"c2 SETMETADATA INBOX (/private/comment \"seed\")\r\n"); !strings.Contains(resp, "c2 OK") {
+		t.Fatalf("SETMETADATA seed failed: %q", resp)
+	}
+	// Remove via NIL.
+	if resp := rawSendCommand(t, conn, br, "c3",
+		"c3 SETMETADATA INBOX (/private/comment NIL)\r\n"); !strings.Contains(resp, "c3 OK") {
+		t.Fatalf("SETMETADATA NIL failed: %q", resp)
+	}
+	// GETMETADATA should now report the entry as NIL (absent).
+	resp := rawSendCommand(t, conn, br, "c4",
+		"c4 GETMETADATA INBOX (/private/comment)\r\n")
+	if !strings.Contains(resp, "* METADATA INBOX (\"/private/comment\" NIL)") {
+		t.Errorf("after NIL removal, expected NIL value in response:\n%s", resp)
+	}
+	if !strings.Contains(resp, "c4 OK") {
+		t.Errorf("GETMETADATA after removal not tagged OK:\n%s", resp)
 	}
 }

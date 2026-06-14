@@ -50,10 +50,13 @@ func (options *GetMetadataOptions) names() []string {
 // GetMetadata sends a GETMETADATA command.
 //
 // This command requires support for the METADATA or METADATA-SERVER extension.
+//
+// The command is encoded in the RFC 5464 §5 options-first order:
+//
+//	"GETMETADATA" [SP "(" option *(SP option) ")"] SP mailbox SP entries
 func (c *Client) GetMetadata(mailbox string, entries []string, options *GetMetadataOptions) *GetMetadataCommand {
 	cmd := &GetMetadataCommand{mailbox: mailbox}
 	enc := c.beginCommand("GETMETADATA", cmd)
-	enc.SP().Mailbox(mailbox)
 	if opts := options.names(); len(opts) > 0 {
 		enc.SP().List(len(opts), func(i int) {
 			opt := opts[i]
@@ -68,6 +71,7 @@ func (c *Client) GetMetadata(mailbox string, entries []string, options *GetMetad
 			}
 		})
 	}
+	enc.SP().Mailbox(mailbox)
 	enc.SP().List(len(entries), func(i int) {
 		enc.String(entries[i])
 	})
