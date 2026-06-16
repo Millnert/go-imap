@@ -125,3 +125,15 @@ type SessionAppendLimit interface {
 	// this server in an APPEND command.
 	AppendLimit() uint32
 }
+
+// SessionEnabled is an IMAP session that wants to be notified when the client
+// ENABLEs capabilities. After the ENABLE command updates the connection's
+// enabled set, Enabled is called with the connection's full enabled capability
+// set, letting the backend mirror that state (e.g. to gate CONDSTORE/QRESYNC
+// responses it generates itself — HIGHESTMODSEQ, MODIFIED, VANISHED).
+type SessionEnabled interface {
+	Session
+
+	// Enabled is called after ENABLE with the connection's enabled capabilities.
+	Enabled(caps imap.CapSet)
+}

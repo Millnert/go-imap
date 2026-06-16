@@ -35,7 +35,22 @@ func (c *Conn) handleEnable(dec *imapwire.Decoder) error {
 	for _, e := range enabled {
 		c.enabled[e] = struct{}{}
 	}
+	// Snapshot the full enabled set under the lock to hand to the backend.
+	var enabledSnapshot imap.CapSet
+	if _, ok := c.session.(SessionEnabled); ok {
+		enabledSnapshot = make(imap.CapSet, len(c.enabled))
+		for cap := range c.enabled {
+			enabledSnapshot[cap] = struct{}{}
+		}
+	}
 	c.mutex.Unlock()
+
+	// Notify a SessionEnabled backend so it can mirror the enabled state (the
+	// fork tracks c.enabled natively, but the backend gates its own
+	// CONDSTORE/QRESYNC responses on it).
+	if sess, ok := c.session.(SessionEnabled); ok {
+		sess.Enabled(enabledSnapshot)
+	}
 
 	enc := newResponseEncoder(c)
 	defer enc.end()

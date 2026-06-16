@@ -48,3 +48,13 @@ func (w *ExpungeWriter) WriteExpunge(seqNum uint32) error {
 	}
 	return w.conn.writeExpunge(seqNum)
 }
+
+// WriteVanished notifies the client that the messages with the provided UIDs have
+// been expunged, as a single VANISHED response. Use this instead of WriteExpunge
+// when the connection has ENABLEd QRESYNC (RFC 7162 §3.2.10).
+func (w *ExpungeWriter) WriteVanished(uids imap.UIDSet, earlier bool) error {
+	if w.conn == nil {
+		return nil
+	}
+	return w.conn.writeVanished(uids, earlier)
+}
