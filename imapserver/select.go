@@ -9,6 +9,26 @@ import (
 	"github.com/emersion/go-imap/v2/internal/imapwire"
 )
 
+// errReadOnly is the tagged NO for a mutating command issued while the mailbox
+// is selected read-only via EXAMINE (RFC 3501 §6.3.2, RFC 9051 §6.3.3).
+var errReadOnly = &imap.Error{
+	Type: imap.StatusResponseTypeNo,
+	Code: "READ-ONLY",
+	Text: "Mailbox is selected read-only",
+}
+
+// checkWritable is checkState(ConnStateSelected) plus the read-only gate.
+// Handlers that mutate the selected mailbox call this instead of checkState.
+func (c *Conn) checkWritable() error {
+	if err := c.checkState(imap.ConnStateSelected); err != nil {
+		return err
+	}
+	if c.readOnly {
+		return errReadOnly
+	}
+	return nil
+}
+
 func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) error {
 	var mailbox string
 	if !dec.ExpectSP() || !dec.ExpectMailbox(&mailbox) {
@@ -103,6 +123,7 @@ func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) er
 			return err
 		}
 		c.state = imap.ConnStateAuthenticated
+		c.readOnly = false
 		err := c.writeStatusResp("", &imap.StatusResponse{
 			Type: imap.StatusResponseTypeOK,
 			Code: "CLOSED",
@@ -163,6 +184,7 @@ func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) er
 	}
 
 	c.state = imap.ConnStateSelected
+	c.readOnly = readOnly
 
 	var (
 		cmdName string
@@ -191,7 +213,9 @@ func (c *Conn) handleUnselect(dec *imapwire.Decoder, expunge bool) error {
 		return err
 	}
 
-	if expunge {
+	// CLOSE expunges only when the mailbox is selected read-write; on an
+	// EXAMINEd mailbox it just deselects (RFC 3501 §6.4.2, RFC 9051 §6.4.2).
+	if expunge && !c.readOnly {
 		w := &ExpungeWriter{conn: c}
 		if err := c.session.Expunge(w, nil); err != nil {
 			return err
@@ -203,6 +227,7 @@ func (c *Conn) handleUnselect(dec *imapwire.Decoder, expunge bool) error {
 	}
 
 	c.state = imap.ConnStateAuthenticated
+	c.readOnly = false
 	return nil
 }
 

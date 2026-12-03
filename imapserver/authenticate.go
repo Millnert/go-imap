@@ -141,6 +141,7 @@ func (c *Conn) handleUnauthenticate(dec *imapwire.Decoder) error {
 		return err
 	}
 	c.state = imap.ConnStateNotAuthenticated
+	c.readOnly = false
 	c.mutex.Lock()
 	c.enabled = make(imap.CapSet)
 	c.mutex.Unlock()

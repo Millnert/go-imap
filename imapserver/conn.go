@@ -46,6 +46,11 @@ type Conn struct {
 
 	state   imap.ConnState
 	session Session
+	// readOnly is true while the selected mailbox was opened with EXAMINE
+	// (RFC 3501 §6.3.2). Like state, it is only touched by the command loop.
+	// It gates STORE, EXPUNGE, UID EXPUNGE, MOVE and UID MOVE (NO [READ-ONLY])
+	// and makes CLOSE skip the implicit expunge.
+	readOnly bool
 }
 
 func newConn(c net.Conn, server *Server) *Conn {
