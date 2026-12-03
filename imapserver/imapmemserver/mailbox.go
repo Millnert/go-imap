@@ -280,7 +280,11 @@ func (mbox *Mailbox) expungeLocked(expunged map[*message]struct{}) (seqNums []ui
 		if _, ok := expunged[msg]; ok {
 			seqNum := uint32(i) + 1
 			seqNums = append(seqNums, seqNum)
-			mbox.tracker.QueueExpunge(seqNum)
+			// The tracker applies each queued EXPUNGE to its running count, so
+			// the number queued must be adjusted for the messages already
+			// removed (n survivors precede this one: its current position is
+			// n+1, i.e. seqNum minus the removals so far).
+			mbox.tracker.QueueExpunge(uint32(n) + 1)
 			mbox.expunged = append(mbox.expunged, expungedMessage{uid: msg.uid, modSeq: expungeModSeq})
 		} else {
 			mbox.l[n] = msg

@@ -9,12 +9,16 @@ import (
 	"github.com/emersion/go-imap/v2/internal/imapwire"
 )
 
-// errReadOnly is the tagged NO for a mutating command issued while the mailbox
-// is selected read-only via EXAMINE (RFC 3501 §6.3.2, RFC 9051 §6.3.3).
-var errReadOnly = &imap.Error{
-	Type: imap.StatusResponseTypeNo,
-	Code: "READ-ONLY",
-	Text: "Mailbox is selected read-only",
+// newReadOnlyError returns the tagged NO for a mutating command issued while
+// the mailbox is selected read-only via EXAMINE (RFC 3501 §6.3.2, RFC 9051
+// §6.3.3). A fresh value per call: the error is handed to callers that may
+// retain or mutate it, so it must not be shared package state.
+func newReadOnlyError() *imap.Error {
+	return &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: "READ-ONLY",
+		Text: "Mailbox is selected read-only",
+	}
 }
 
 // checkWritable is checkState(ConnStateSelected) plus the read-only gate.
@@ -24,7 +28,7 @@ func (c *Conn) checkWritable() error {
 		return err
 	}
 	if c.readOnly {
-		return errReadOnly
+		return newReadOnlyError()
 	}
 	return nil
 }
@@ -215,8 +219,12 @@ func (c *Conn) handleUnselect(dec *imapwire.Decoder, expunge bool) error {
 
 	// CLOSE expunges only when the mailbox is selected read-write; on an
 	// EXAMINEd mailbox it just deselects (RFC 3501 §6.4.2, RFC 9051 §6.4.2).
+	//
+	// The expunge on CLOSE is silent: RFC 3501 §6.4.2 says CLOSE removes the
+	// \Deleted messages "without sending EXPUNGE responses", so the writer
+	// carries no connection (its methods are no-ops).
 	if expunge && !c.readOnly {
-		w := &ExpungeWriter{conn: c}
+		w := &ExpungeWriter{}
 		if err := c.session.Expunge(w, nil); err != nil {
 			return err
 		}

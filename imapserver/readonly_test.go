@@ -3,6 +3,7 @@ package imapserver_test
 import (
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 
 	"github.com/emersion/go-imap/v2"
@@ -22,6 +23,14 @@ const (
 // logged-in client. INBOX holds two messages; "Archive" is an empty mailbox.
 func newReadOnlyClientServerPair(t *testing.T) (*imapclient.Client, func()) {
 	t.Helper()
+	return newReadOnlyClientServerPairOpts(t, nil, nil)
+}
+
+// newReadOnlyClientServerPairOpts is newReadOnlyClientServerPair with client
+// options (e.g. a UnilateralDataHandler to observe untagged responses) and an
+// optional wrapper around the server-side session.
+func newReadOnlyClientServerPairOpts(t *testing.T, opts *imapclient.Options, wrap func(*imapmemserver.UserSession) imapserver.Session) (*imapclient.Client, func()) {
+	t.Helper()
 
 	u := imapmemserver.NewUser(readOnlyTestUsername, readOnlyTestPassword)
 	u.Create("INBOX", nil)
@@ -29,7 +38,11 @@ func newReadOnlyClientServerPair(t *testing.T) (*imapclient.Client, func()) {
 
 	srv := imapserver.New(&imapserver.Options{
 		NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
-			return imapmemserver.NewUserSession(u), nil, nil
+			sess := imapmemserver.NewUserSession(u)
+			if wrap != nil {
+				return wrap(sess), nil, nil
+			}
+			return sess, nil, nil
 		},
 		InsecureAuth: true,
 		Caps: imap.CapSet{
@@ -48,7 +61,7 @@ func newReadOnlyClientServerPair(t *testing.T) (*imapclient.Client, func()) {
 	if err != nil {
 		t.Fatalf("net.Dial() = %v", err)
 	}
-	c := imapclient.New(conn, nil)
+	c := imapclient.New(conn, opts)
 	if err := c.Login(readOnlyTestUsername, readOnlyTestPassword).Wait(); err != nil {
 		t.Fatalf("Login() = %v", err)
 	}
@@ -152,13 +165,8 @@ func TestExamineRejectsMutations(t *testing.T) {
 	}
 
 	// Positive control: read-write SELECT permits STORE, and CLOSE expunges.
-	// Message 1 is un-deleted first so that exactly one message is expunged:
-	// imapmemserver's multi-message expunge currently panics (it queues
-	// unadjusted sequence numbers), which is unrelated to read-only handling.
-	undeleted := &imap.StoreFlags{Op: imap.StoreFlagsDel, Flags: []imap.Flag{imap.FlagDeleted}}
-	if err := c.Store(imap.SeqSetNum(1), undeleted, nil).Close(); err != nil {
-		t.Fatalf("STORE -FLAGS after read-write SELECT = %v, want OK", err)
-	}
+	// Message 1 still carries \Deleted; flag message 2 too so CLOSE expunges
+	// BOTH (a multi-message expunge).
 	if err := c.Store(imap.SeqSetNum(2), deleted, nil).Close(); err != nil {
 		t.Fatalf("STORE after read-write SELECT = %v, want OK", err)
 	}
@@ -169,8 +177,8 @@ func TestExamineRejectsMutations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("final SELECT = %v", err)
 	}
-	if data.NumMessages != 1 {
-		t.Errorf("after read-write CLOSE NumMessages = %d, want 1", data.NumMessages)
+	if data.NumMessages != 0 {
+		t.Errorf("after read-write CLOSE NumMessages = %d, want 0", data.NumMessages)
 	}
 	data, err = c.Select("Archive", nil).Wait()
 	if err != nil {
@@ -196,5 +204,128 @@ func TestSelectAfterExamineClearsReadOnly(t *testing.T) {
 	flagged := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagFlagged}}
 	if err := c.Store(imap.SeqSetNum(1), flagged, nil).Close(); err != nil {
 		t.Fatalf("STORE after EXAMINE->SELECT = %v, want OK", err)
+	}
+}
+
+// TestExamineUnselectSelectStore: EXAMINE, UNSELECT, then a read-write SELECT
+// of the same mailbox must clear the read-only mode, so STORE works.
+func TestExamineUnselectSelectStore(t *testing.T) {
+	c, done := newReadOnlyClientServerPair(t)
+	defer done()
+
+	if _, err := c.Select("INBOX", &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+		t.Fatalf("EXAMINE = %v", err)
+	}
+	if err := c.Unselect().Wait(); err != nil {
+		t.Fatalf("UNSELECT = %v", err)
+	}
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("SELECT = %v", err)
+	}
+	flagged := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagFlagged}}
+	if err := c.Store(imap.SeqSetNum(1), flagged, nil).Close(); err != nil {
+		t.Fatalf("STORE after EXAMINE->UNSELECT->SELECT = %v, want OK", err)
+	}
+}
+
+// loudExpungeSession is an imapmemserver session whose Expunge, unlike
+// imapmemserver's, writes through the ExpungeWriter it is handed (as a real
+// backend does), so a test can see whether the server gives CLOSE a writer that
+// reaches the client.
+type loudExpungeSession struct{ *imapmemserver.UserSession }
+
+func (s loudExpungeSession) Expunge(w *imapserver.ExpungeWriter, uids *imap.UIDSet) error {
+	if err := w.WriteExpunge(1); err != nil {
+		return err
+	}
+	if err := w.WriteVanished(imap.UIDSetNum(1), false); err != nil {
+		return err
+	}
+	return s.UserSession.Expunge(w, uids)
+}
+
+// TestCloseSendsNoExpungeResponses: RFC 3501 §6.4.2 — CLOSE removes the
+// \Deleted messages WITHOUT sending untagged EXPUNGE (or VANISHED) responses.
+func TestCloseSendsNoExpungeResponses(t *testing.T) {
+	var expunges, vanished atomic.Int32
+	c, done := newReadOnlyClientServerPairOpts(t, &imapclient.Options{
+		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
+			Expunge:  func(uint32) { expunges.Add(1) },
+			Vanished: func(*imap.VanishedData) { vanished.Add(1) },
+		},
+	}, func(u *imapmemserver.UserSession) imapserver.Session { return loudExpungeSession{u} })
+	defer done()
+
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("SELECT = %v", err)
+	}
+	deleted := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagDeleted}, Silent: true}
+	if err := c.Store(imap.SeqSetNum(1), deleted, nil).Close(); err != nil {
+		t.Fatalf("STORE = %v", err)
+	}
+	if err := c.Store(imap.SeqSetNum(2), deleted, nil).Close(); err != nil {
+		t.Fatalf("STORE = %v", err)
+	}
+	if err := c.UnselectAndExpunge().Wait(); err != nil {
+		t.Fatalf("CLOSE = %v", err)
+	}
+	// The mailbox really was expunged.
+	data, err := c.Select("INBOX", nil).Wait()
+	if err != nil {
+		t.Fatalf("SELECT after CLOSE = %v", err)
+	}
+	if data.NumMessages != 0 {
+		t.Errorf("NumMessages after CLOSE = %d, want 0", data.NumMessages)
+	}
+	if n := expunges.Load(); n != 0 {
+		t.Errorf("CLOSE sent %d untagged EXPUNGE responses, want 0", n)
+	}
+	if n := vanished.Load(); n != 0 {
+		t.Errorf("CLOSE sent %d VANISHED responses, want 0", n)
+	}
+}
+
+// TestExpungeMultipleMessages: EXPUNGE of several messages reports each
+// message once, and the mailbox ends up empty (imapmemserver queues the
+// tracker numbers adjusted for earlier removals).
+func TestExpungeMultipleMessages(t *testing.T) {
+	c, done := newReadOnlyClientServerPair(t)
+	defer done()
+
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("SELECT = %v", err)
+	}
+	deleted := &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagDeleted}, Silent: true}
+	if err := c.Store(imap.SeqSetNum(1, 2), deleted, nil).Close(); err != nil {
+		t.Fatalf("STORE = %v", err)
+	}
+	seqNums, err := c.Expunge().Collect()
+	if err != nil {
+		t.Fatalf("EXPUNGE = %v", err)
+	}
+	if len(seqNums) != 2 {
+		t.Errorf("EXPUNGE reported %v, want 2 responses", seqNums)
+	}
+}
+
+// TestMoveMultipleMessages: a MOVE of several messages empties the source and
+// fills the destination (imapmemserver queues adjusted tracker numbers).
+func TestMoveMultipleMessages(t *testing.T) {
+	c, done := newReadOnlyClientServerPair(t)
+	defer done()
+
+	if _, err := c.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("SELECT = %v", err)
+	}
+	if _, err := c.Move(imap.SeqSetNum(1, 2), "Archive").Wait(); err != nil {
+		t.Fatalf("MOVE = %v", err)
+	}
+	data, err := c.Select("INBOX", nil).Wait()
+	if err != nil || data.NumMessages != 0 {
+		t.Fatalf("INBOX after MOVE: %+v, %v; want 0 messages", data, err)
+	}
+	data, err = c.Select("Archive", nil).Wait()
+	if err != nil || data.NumMessages != 2 {
+		t.Fatalf("Archive after MOVE: %+v, %v; want 2 messages", data, err)
 	}
 }
